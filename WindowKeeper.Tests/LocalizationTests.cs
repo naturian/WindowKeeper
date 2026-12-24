@@ -11,7 +11,7 @@ public sealed class LocalizationTests
         try
         {
             Loc.Initialize("de");
-            Assert.Equal("Speichern", Loc.T("Common.Save"));
+            Assert.Equal("Schließen", Loc.T("Common.Close"));
             Assert.Equal("Einstellungen…", Loc.T("Tray.Settings"));
         }
         finally
@@ -26,7 +26,7 @@ public sealed class LocalizationTests
         try
         {
             Loc.Initialize("fr");
-            Assert.Equal("Save", Loc.T("Common.Save"));
+            Assert.Equal("Close", Loc.T("Common.Close"));
         }
         finally
         {

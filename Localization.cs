@@ -28,57 +28,44 @@ internal static class Loc
     private static readonly Dictionary<string, string[]> Table = new(StringComparer.Ordinal)
     {
         // common
-        ["Common.Save"] = ["Save", "Speichern"],
-        ["Common.Cancel"] = ["Cancel", "Abbrechen"],
+        ["Common.Press"] = ["Press", "Drücken"],
         ["Common.Close"] = ["Close", "Schließen"],
 
         // tray
         ["Tray.Settings"] = ["Settings…", "Einstellungen…"],
-        ["Tray.Enabled"] = ["Automatic positioning", "Automatische Positionierung"],
-        ["Tray.Advanced"] = ["Advanced", "Erweitert"],
-        ["Tray.ForgetCurrent"] = [
-            "Forget positions for this display setup",
-            "Positionen dieser Monitor-Konfiguration vergessen"],
-        ["Tray.ForgetAll"] = ["Forget all saved positions", "Alle gespeicherten Positionen vergessen"],
-        ["Tray.ForgetAllConfirm"] = [
-            "Forget positions for every display setup?",
-            "Positionen für alle Monitor-Konfigurationen vergessen?"],
-        ["Tray.OpenData"] = ["Open data folder", "Datenordner öffnen"],
-        ["Tray.About"] = ["About and diagnostics…", "Info und Diagnose…"],
         ["Tray.Exit"] = ["Exit", "Beenden"],
-        ["Tray.Tooltip"] = [
-            "WindowKeeper – Win+Shift+Z toggles automatic positioning",
-            "WindowKeeper – Win+Umschalt+Z schaltet die Automatik um"],
-        ["Tray.BalloonEnabled"] = ["Automatic positioning enabled", "Automatische Positionierung aktiviert"],
-        ["Tray.BalloonDisabled"] = ["Automatic positioning disabled", "Automatische Positionierung deaktiviert"],
+        ["Tray.TooltipEnabled"] = ["WindowKeeper", "WindowKeeper"],
+        ["Tray.TooltipDisabled"] = ["WindowKeeper – paused", "WindowKeeper – pausiert"],
+        ["Tray.BalloonEnabled"] = ["Window positions are remembered again", "Fensterpositionen werden wieder gemerkt"],
+        ["Tray.BalloonDisabled"] = ["Paused", "Pausiert"],
 
-        // settings dialog
-        ["Settings.Title"] = ["WindowKeeper settings", "WindowKeeper-Einstellungen"],
-        ["Settings.General"] = ["General", "Allgemein"],
-        ["Settings.Enable"] = ["Enable automatic positioning", "Automatische Positionierung aktivieren"],
-        ["Settings.Threshold"] = ["Top-left detection distance", "Erkennungsabstand zur linken oberen Ecke"],
-        ["Settings.Pixels"] = ["pixels", "Pixel"],
-        ["Settings.MinLifetime"] = [
-            "Ignore untouched windows shorter than",
-            "Unberührte Fenster ignorieren, wenn kürzer offen als"],
-        ["Settings.Seconds"] = ["seconds", "Sekunden"],
-        ["Settings.MaxAge"] = ["Forget unused positions after", "Ungenutzte Positionen vergessen nach"],
-        ["Settings.Days"] = ["days", "Tagen"],
-        ["Settings.Cascade"] = ["Offset additional matching windows by", "Weitere gleiche Fenster versetzen um"],
-        ["Settings.Language"] = ["Language", "Sprache"],
-        ["Settings.LanguageAuto"] = ["Automatic (system)", "Automatisch (System)"],
-        ["Settings.AddOpen"] = ["Add an open application:", "Offene Anwendung hinzufügen:"],
-        ["Settings.AddRule"] = ["Add rule", "Regel hinzufügen"],
-        ["Settings.Rules"] = ["Application rules", "Anwendungsregeln"],
-        ["Settings.AddManual"] = ["Add manually", "Manuell hinzufügen"],
-        ["Settings.RemoveSelected"] = ["Remove selected", "Auswahl entfernen"],
-        ["Settings.ColProcess"] = ["Process", "Prozess"],
-        ["Settings.ColMode"] = ["Mode", "Modus"],
-        ["Settings.ColShare"] = ["Share position", "Position teilen"],
-        ["Settings.ColHide"] = ["Hide titles", "Titel verbergen"],
-        ["Settings.RuleNeedsProcess"] = [
-            "Every rule needs a process name.",
-            "Jede Regel braucht einen Prozessnamen."],
+        // settings window
+        ["Settings.Enable"] = ["Remember window positions", "Fensterpositionen merken"],
+        ["Settings.Hotkey"] = ["Toggle with Win+Shift+Z", "Umschalten mit Win+Umschalt+Z"],
+        ["Settings.Exceptions"] = ["Exceptions", "Ausnahmen"],
+        ["Settings.NoExceptions"] = [
+            "None. Every window returns to where it was closed.",
+            "Keine. Jedes Fenster öffnet sich dort, wo es geschlossen wurde."],
+        ["Settings.AddApp"] = ["Add app", "App hinzufügen"],
+        ["Settings.RemoveApp"] = ["Remove {0}", "{0} entfernen"],
+        ["Settings.BrowseApp"] = ["Other app…", "Andere App…"],
+        ["Settings.BrowseTitle"] = ["Choose an app", "App auswählen"],
+        ["Settings.BrowseFilter"] = ["Apps", "Programme"],
+        ["Settings.Forget"] = ["Forget positions…", "Positionen vergessen…"],
+        ["Settings.ForgetCurrent"] = ["For the current monitor setup", "Für die aktuelle Monitoranordnung"],
+        ["Settings.ForgetAll"] = ["For all monitor setups", "Für alle Monitoranordnungen"],
+        ["Settings.About"] = ["Version {0} · About", "Version {0} · Info"],
+        ["Forget.CurrentConfirm"] = [
+            "Forget all positions for the current monitor setup?",
+            "Alle Positionen für die aktuelle Monitoranordnung vergessen?"],
+        ["Forget.AllConfirm"] = [
+            "Forget all positions for every monitor setup?",
+            "Alle Positionen für jede Monitoranordnung vergessen?"],
+        ["Behavior.SharedPosition"] = ["One position for all windows", "Eine Position für alle Fenster"],
+        ["Behavior.Center"] = ["Always center", "Immer zentrieren"],
+        ["Behavior.Ignore"] = ["Leave alone", "Nicht anfassen"],
+        ["Behavior.HiddenTitles"] = ["Hide window titles", "Fenstertitel verbergen"],
+        ["Behavior.Default"] = ["Remember each window", "Jedes Fenster merken"],
 
         // about dialog
         ["About.Title"] = ["About WindowKeeper", "Über WindowKeeper"],
@@ -95,6 +82,7 @@ internal static class Loc
         ["About.UpdateTitle"] = ["WindowKeeper update", "WindowKeeper-Update"],
         ["About.UpdateFailed"] = ["Update check failed.", "Update-Prüfung fehlgeschlagen."],
         ["About.ReportProblem"] = ["Report a problem", "Problem melden"],
+        ["About.OpenData"] = ["Open data folder", "Datenordner öffnen"],
         ["About.OpenLogs"] = ["Open logs", "Logs öffnen"],
         ["About.CopyDiagnostics"] = ["Copy diagnostics", "Diagnose kopieren"],
 

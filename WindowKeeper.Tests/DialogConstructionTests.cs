@@ -14,10 +14,48 @@ public sealed class DialogConstructionTests
         };
 
         using var dialog = new SettingsForm(settings,
-            [new OpenWindowInfo("explorer", "Documents")]);
+            [new OpenApp("explorer", "Windows Explorer")]);
 
-        Assert.Equal("WindowKeeper settings", dialog.Text);
+        Assert.Equal("WindowKeeper", dialog.Text);
         Assert.True(dialog.Controls.Count > 0);
+    }
+
+    [Fact]
+    public void AddingAnAppReportsTheNewRuleImmediately()
+    {
+        using var dialog = new SettingsForm(new Settings(), []);
+        IReadOnlyList<WindowRule>? reported = null;
+        dialog.RulesChanged += rules => reported = rules;
+
+        dialog.AddRule("msedge");
+        dialog.AddRule("MSEDGE");
+
+        WindowRule rule = Assert.Single(reported!);
+        Assert.Equal(AppBehavior.SharedPosition, AppBehaviors.Of(rule));
+    }
+
+    [Fact]
+    public void ShowingTheStateIsNotReportedAsUserChange()
+    {
+        using var dialog = new SettingsForm(new Settings { Enabled = true }, []);
+        int changes = 0;
+        dialog.EnabledChangedByUser += _ => changes++;
+
+        dialog.ShowEnabled(false);
+
+        Assert.Equal(0, changes);
+    }
+
+    [Theory]
+    [InlineData("normal", false, true, AppBehavior.HiddenTitles)]
+    [InlineData("normal", false, false, AppBehavior.Default)]
+    public void UncommonRulesStaySelectable(string mode, bool ignoreTitle, bool hashTitle, object expected)
+    {
+        var rule = new WindowRule { Process = "a", Mode = mode, IgnoreTitle = ignoreTitle, HashTitle = hashTitle };
+
+        Assert.Equal((AppBehavior)expected, AppBehaviors.Of(rule));
+        Assert.Contains((AppBehavior)expected, AppBehaviors.ChoicesFor(rule));
+        Assert.Equal(3, AppBehaviors.ChoicesFor(new WindowRule { Mode = "center" }).Count);
     }
 
     [Fact]

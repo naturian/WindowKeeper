@@ -69,20 +69,22 @@ tested, checksummed and supplied with build provenance by GitHub Actions.
 
 - `Win+Shift+Z` toggles automatic positioning. (`Win+Z` intentionally stays
   free — Windows snap layouts live there.)
-- The compact tray menu provides settings, the checked automatic-positioning
-  toggle and exit. Reset and diagnostic tools remain available under
-  **Advanced**.
-- Double-click the tray icon or choose **Settings…** to edit behavior and
-  per-application rules without restarting WindowKeeper. Rules can be added
-  directly from a list of currently open applications.
-- **About and diagnostics…** shows a privacy-safe environment summary, opens
-  the local logs and performs an explicit, manual update check against GitHub.
+- The tray icon follows the light or dark taskbar and turns gray while
+  WindowKeeper is paused. Its menu contains the on/off switch, the settings
+  and exit.
+- Double-click the tray icon to open the settings. Changes take effect
+  immediately. Under **Exceptions**, each app can share one position between
+  all its windows, always be centered, or be left alone.
+- **Forget positions…** clears the saved positions for the current or for all
+  monitor setups.
+- **About** shows a privacy-safe environment summary, opens the data and log
+  folders and performs an explicit, manual update check against GitHub.
 
 ## Configuration
 
-`%APPDATA%\WindowKeeper\settings.json` is created on first run. The settings
-window is the recommended editor and applies changes immediately. Manual JSON
-edits are read the next time WindowKeeper starts:
+The settings window covers everything most people need. Further options are
+available in `%APPDATA%\WindowKeeper\settings.json`, which is created on first
+run. Exit WindowKeeper before editing the file; it is read at startup:
 
 ```json
 {
@@ -102,9 +104,7 @@ edits are read the next time WindowKeeper starts:
 ```
 
 - `Enabled` — persists the tray/hotkey toggle across restarts.
-- `Language` — UI language: `auto` (follow Windows), `en` or `de`. The tray
-  menu switches immediately when changed in the settings window; dialogs pick
-  up the language when they are reopened.
+- `Language` — UI language: `auto` (follow Windows), `en` or `de`.
 - `TopLeftThreshold` — distance (px) from the top-left corner up to which a
   window counts as a "top-left opener" (centering fallback).
 - `MinLifetimeMs` — windows that close sooner and were never touched are not
@@ -168,8 +168,8 @@ By default, the position key includes the visible window title. Depending on
 the application this may contain a document, folder or page name. Use
 `IgnoreTitle` when all windows of a process should share a position, or
 `HashTitle` when separate positions are desired without storing titles in
-plaintext. Entries saved before such a rule existed are converted when the rule
-is saved. A quarantined `positions.corrupt-…` file is left as it is and may
+plaintext. Entries saved before such a rule existed are converted when the
+settings window is closed or WindowKeeper starts. A quarantined `positions.corrupt-…` file is left as it is and may
 still contain titles. No data is transmitted anywhere.
 
 ## Building & setup

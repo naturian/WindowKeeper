@@ -49,7 +49,4 @@ internal sealed class WindowRule
     }
 }
 
-internal sealed record OpenWindowInfo(string Process, string Title)
-{
-    public override string ToString() => $"{Process} — {Title}";
-}
+internal sealed record OpenApp(string Process, string Name);

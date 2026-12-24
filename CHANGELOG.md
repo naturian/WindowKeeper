@@ -21,6 +21,14 @@ Version 2.4.3 and earlier cannot find the converted profiles. Keep a copy of
 
 ### Changed
 
+- New, simpler settings window: one switch and a list of exceptions. Changes
+  apply immediately. Detection distance, minimum lifetime, expiry, cascade
+  offset, language and title hashing are now set in `settings.json` only;
+  existing values keep working.
+- New icon that stays sharp at small sizes, follows the light or dark taskbar
+  and turns gray while WindowKeeper is paused.
+- Shorter tray menu. Forgetting positions and diagnostics moved to the
+  settings window.
 - Monitor profiles are identified by resolution, layout and DPI scaling only.
   Display names and the taskbar no longer matter. Existing profiles for the
   same setup are merged; the most recently used position wins.
@@ -53,5 +61,5 @@ Version 2.4.3 and earlier cannot find the converted profiles. Keep a copy of
   current profile was empty.
 - Windows opened while automatic positioning was disabled were not tracked
   after it was enabled again.
-- The language selection was cut off in the settings dialog.
+- The tray icon stayed missing after Explorer had restarted.
 - Leftover temporary files are removed at startup.

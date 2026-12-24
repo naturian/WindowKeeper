@@ -1,259 +1,376 @@
-using System.ComponentModel;
-
 namespace WindowKeeper;
 
+// Every change takes effect immediately; there is nothing to confirm. Rarely
+// needed values are available in settings.json only.
 internal sealed class SettingsForm : Form
 {
-    private static readonly string[] RuleModes = ["normal", "ignore", "center"];
-    private static readonly string[] LanguageCodes = ["auto", "en", "de"];
-    private readonly Settings target;
-    private readonly BindingList<WindowRule> rules;
-    private readonly CheckBox enabled = new() { Text = Loc.T("Settings.Enable"), AutoSize = true };
-    private readonly ComboBox language = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
-    private readonly NumericUpDown topLeftThreshold = Number(0, 5_000, 10);
-    private readonly NumericUpDown minimumLifetimeSeconds = Number(0, 3_600, 1);
-    private readonly NumericUpDown maximumAgeDays = Number(1, 3_650, 1);
-    private readonly NumericUpDown cascadeOffset = Number(0, 250, 1);
-    private readonly ComboBox openWindows = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
-    private readonly DataGridView ruleGrid = new()
-    {
-        AllowUserToAddRows = false,
-        AllowUserToDeleteRows = true,
-        AutoGenerateColumns = false,
-        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-        BackgroundColor = SystemColors.Window,
-        BorderStyle = BorderStyle.None,
-        ColumnHeadersHeight = 34,
-        ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
-        Dock = DockStyle.Fill,
-        MultiSelect = false,
-        RowHeadersVisible = false,
-        SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-    };
+    private const int ContentWidth = 480;
+    private const int VisibleRows = 6;
 
-    public SettingsForm(Settings settings, IReadOnlyList<OpenWindowInfo> windows)
-    {
-        target = settings;
-        rules = new BindingList<WindowRule>(settings.Rules.Select(rule => rule.Copy()).ToList());
+    private readonly Theme theme = Theme.Current;
+    private readonly IReadOnlyList<OpenApp> openApps;
+    private readonly List<WindowRule> rules;
+    private readonly ToggleSwitch enabledSwitch;
+    private readonly TableLayoutPanel root;
+    private readonly CardPanel exceptions;
+    private readonly List<(Control Control, string Family, float Ratio)> derivedFonts = [];
+    private bool synchronizing;
 
-        Text = Loc.T("Settings.Title");
+    public event Action<bool>? EnabledChangedByUser;
+    public event Action<IReadOnlyList<WindowRule>>? RulesChanged;
+    public event Action<bool>? ForgetRequested; // true: every display setup
+    public event Action<IWin32Window>? AboutRequested;
+
+    public SettingsForm(Settings settings, IReadOnlyList<OpenApp> openApps)
+    {
+        this.openApps = openApps;
+        rules = settings.Rules.Select(rule => rule.Copy()).ToList();
+
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Text = "WindowKeeper";
+        BackColor = theme.Window;
+        ForeColor = theme.Text;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(760, 560);
-        Size = new Size(860, 650);
         ShowInTaskbar = true;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        ClientSize = new Size(ContentWidth, 400);
 
-        enabled.Checked = settings.Enabled;
-        language.Items.AddRange([Loc.T("Settings.LanguageAuto"), "English", "Deutsch"]);
-        language.SelectedIndex = Math.Max(0, Array.IndexOf(LanguageCodes, settings.Language));
-        topLeftThreshold.Value = settings.TopLeftThreshold;
-        minimumLifetimeSeconds.Value = settings.MinLifetimeMs / 1_000m;
-        maximumAgeDays.Value = settings.MaxAgeDays;
-        cascadeOffset.Value = settings.CascadeOffset;
+        enabledSwitch = new ToggleSwitch(theme)
+        {
+            Checked = settings.Enabled,
+            AccessibleName = Loc.T("Settings.Enable"),
+            BackColor = theme.Card,
+            Anchor = AnchorStyles.Right,
+        };
+        enabledSwitch.CheckedChanged += (_, _) =>
+        {
+            if (!synchronizing)
+                EnabledChangedByUser?.Invoke(enabledSwitch.Checked);
+        };
 
-        foreach (OpenWindowInfo window in windows)
-            openWindows.Items.Add(window);
-        if (openWindows.Items.Count > 0)
-            openWindows.SelectedIndex = 0;
+        exceptions = new CardPanel(theme)
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            Dock = DockStyle.Top,
+            Margin = Padding.Empty,
+            Padding = new Padding(1, 4, 1, 4),
+        };
 
-        ConfigureRuleGrid();
-        Controls.Add(BuildLayout());
-        AcceptButton = FindButton(Loc.T("Common.Save"));
-        CancelButton = FindButton(Loc.T("Common.Cancel"));
+        root = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            Dock = DockStyle.Top,
+            Padding = new Padding(20, 20, 20, 16),
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.Controls.Add(BuildEnabledCard());
+        root.Controls.Add(BuildExceptionsHeader());
+        root.Controls.Add(exceptions);
+        root.Controls.Add(BuildFooter());
+        root.SizeChanged += (_, _) => FitHeight();
+        Controls.Add(root);
+
+        RebuildExceptions();
+        ResumeLayout(true);
+        FitHeight();
     }
 
-    private TableLayoutPanel BuildLayout()
+    // Reflects a change made elsewhere, for example with the hotkey.
+    public void ShowEnabled(bool value)
     {
-        var root = new TableLayoutPanel
-        {
-            ColumnCount = 1,
-            Dock = DockStyle.Fill,
-            Padding = new Padding(20),
-            RowCount = 4,
-        };
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        synchronizing = true;
+        enabledSwitch.Checked = value;
+        synchronizing = false;
+    }
 
-        var general = new GroupBox { Text = Loc.T("Settings.General"), Dock = DockStyle.Top, AutoSize = true };
-        var generalGrid = new TableLayoutPanel
+    // Moving to a monitor with different scaling changes only the font of the
+    // window itself; fonts set on individual controls have to follow.
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        foreach (var (control, family, ratio) in derivedFonts)
+            control.Font = new Font(family, Font.Size * ratio);
+    }
+
+    private T WithFont<T>(T control, string family, float ratio) where T : Control
+    {
+        derivedFonts.Add((control, family, ratio));
+        control.Font = new Font(family, Font.Size * ratio);
+        return control;
+    }
+
+    private void FitHeight() => ClientSize = new Size(ClientSize.Width, root.Height);
+
+    private CardPanel BuildEnabledCard()
+    {
+        var card = new CardPanel(theme)
         {
             AutoSize = true,
-            ColumnCount = 3,
-            Dock = DockStyle.Fill,
-            Padding = new Padding(12, 14, 12, 12),
+            ColumnCount = 2,
+            Dock = DockStyle.Top,
+            Margin = Padding.Empty,
+            Padding = new Padding(14, 12, 12, 12),
         };
-        generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 245));
-        generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
-        generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        generalGrid.Controls.Add(enabled, 0, 0);
-        generalGrid.SetColumnSpan(enabled, 3);
-        AddNumberRow(generalGrid, 1, Loc.T("Settings.Threshold"), topLeftThreshold, Loc.T("Settings.Pixels"));
-        AddNumberRow(generalGrid, 2, Loc.T("Settings.MinLifetime"), minimumLifetimeSeconds, Loc.T("Settings.Seconds"));
-        AddNumberRow(generalGrid, 3, Loc.T("Settings.MaxAge"), maximumAgeDays, Loc.T("Settings.Days"));
-        AddNumberRow(generalGrid, 4, Loc.T("Settings.Cascade"), cascadeOffset, Loc.T("Settings.Pixels"));
-        AddNumberRow(generalGrid, 5, Loc.T("Settings.Language"), language, "");
-        general.Controls.Add(generalGrid);
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        Label title = Caption(Loc.T("Settings.Enable"));
+        title.BackColor = theme.Card;
+        title.Click += (_, _) => enabledSwitch.Checked = !enabledSwitch.Checked;
+        card.Controls.Add(title, 0, 0);
+        card.Controls.Add(WithFont(new Label
+        {
+            Text = Loc.T("Settings.Hotkey"),
+            AutoSize = true,
+            BackColor = theme.Card,
+            ForeColor = theme.SecondaryText,
+            Margin = new Padding(0, 2, 0, 0),
+        }, Font.FontFamily.Name, 0.9f), 0, 1);
+        card.Controls.Add(enabledSwitch, 1, 0);
+        card.SetRowSpan(enabledSwitch, 2);
+        return card;
+    }
 
-        var picker = new TableLayoutPanel
+    private TableLayoutPanel BuildExceptionsHeader()
+    {
+        var header = new TableLayoutPanel
         {
             AutoSize = true,
+            ColumnCount = 2,
+            Dock = DockStyle.Top,
+            Margin = new Padding(0, 20, 0, 8),
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        Label title = Caption(Loc.T("Settings.Exceptions"));
+        title.Anchor = AnchorStyles.Left;
+        header.Controls.Add(title, 0, 0);
+        ThemedButton add = FlatButton(Loc.T("Settings.AddApp"));
+        add.Click += (_, _) => ShowMenu(BuildAddMenu(), add);
+        header.Controls.Add(add, 1, 0);
+        return header;
+    }
+
+    private TableLayoutPanel BuildFooter()
+    {
+        var footer = new TableLayoutPanel
+        {
+            AutoSize = true,
+            ColumnCount = 2,
+            Dock = DockStyle.Top,
+            Margin = new Padding(0, 20, 0, 0),
+        };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        ThemedButton forget = FlatButton(Loc.T("Settings.Forget"));
+        forget.Anchor = AnchorStyles.Left;
+        forget.Click += (_, _) => ShowMenu(BuildForgetMenu(), forget);
+        footer.Controls.Add(forget, 0, 0);
+        var about = new LinkLabel
+        {
+            Text = Loc.F("Settings.About", Diagnostics.VersionText),
+            AutoSize = true,
+            Anchor = AnchorStyles.Right,
+            LinkBehavior = LinkBehavior.HoverUnderline,
+            LinkColor = theme.Accent,
+            ActiveLinkColor = theme.Accent,
+            Margin = Padding.Empty,
+        };
+        about.LinkClicked += (_, _) => AboutRequested?.Invoke(this);
+        footer.Controls.Add(WithFont(about, Font.FontFamily.Name, 0.9f), 1, 0);
+        return footer;
+    }
+
+    private void RebuildExceptions()
+    {
+        exceptions.SuspendLayout();
+        foreach (Control previous in exceptions.Controls.Cast<Control>().ToList())
+            previous.Dispose();
+        exceptions.RowStyles.Clear();
+
+        Control content;
+        if (rules.Count == 0)
+        {
+            content = new Label
+            {
+                Text = Loc.T("Settings.NoExceptions"),
+                AutoSize = true,
+                BackColor = theme.Card,
+                ForeColor = theme.SecondaryText,
+                Margin = new Padding(13, 10, 13, 10),
+                MaximumSize = new Size(ContentWidth - 70, 0),
+            };
+        }
+        else
+        {
+            content = BuildRuleList();
+        }
+        // Automatic scaling covers only what exists before the window is shown.
+        if (IsHandleCreated && DeviceDpi != 96)
+            content.Scale(new SizeF(DeviceDpi / 96f, DeviceDpi / 96f));
+        exceptions.Controls.Add(content);
+        exceptions.ResumeLayout(true);
+    }
+
+    private Panel BuildRuleList()
+    {
+        const int rowHeight = 42;
+        var list = new Panel
+        {
+            AutoScroll = rules.Count > VisibleRows,
+            BackColor = theme.Card,
+            Dock = DockStyle.Top,
+            Height = rowHeight * Math.Min(rules.Count, VisibleRows),
+            Margin = Padding.Empty,
+        };
+        // Docked controls stack in reverse order.
+        foreach (WindowRule rule in Enumerable.Reverse(rules))
+            list.Controls.Add(BuildRuleRow(rule, rowHeight));
+        for (int i = 0; i < list.Controls.Count; i++)
+            list.Controls[i].TabIndex = list.Controls.Count - i;
+        return list;
+    }
+
+    private TableLayoutPanel BuildRuleRow(WindowRule rule, int height)
+    {
+        string name = NameOf(rule.Process);
+        var row = new TableLayoutPanel
+        {
+            BackColor = theme.Card,
             ColumnCount = 3,
             Dock = DockStyle.Top,
-            Margin = new Padding(0, 12, 0, 8),
+            Height = height,
+            Margin = Padding.Empty,
+            Padding = new Padding(12, 0, 6, 0),
+            RowCount = 1,
         };
-        picker.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        picker.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        picker.Controls.Add(new Label { Text = Loc.T("Settings.AddOpen"), AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-        picker.Controls.Add(openWindows, 1, 0);
-        var add = new Button { Text = Loc.T("Settings.AddRule"), AutoSize = true, MinimumSize = new Size(0, 32) };
-        add.Click += (_, _) => AddSelectedWindow();
-        picker.Controls.Add(add, 2, 0);
-
-        var rulesGroup = new GroupBox { Text = Loc.T("Settings.Rules"), Dock = DockStyle.Fill };
-        var rulesLayout = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, Padding = new Padding(8) };
-        rulesLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        rulesLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        rulesLayout.Controls.Add(ruleGrid, 0, 0);
-        var ruleButtons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Dock = DockStyle.Fill };
-        var addManual = new Button { Text = Loc.T("Settings.AddManual"), AutoSize = true, MinimumSize = new Size(0, 32) };
-        addManual.Click += (_, _) => rules.Add(new WindowRule());
-        var remove = new Button { Text = Loc.T("Settings.RemoveSelected"), AutoSize = true, MinimumSize = new Size(0, 32) };
-        remove.Click += (_, _) => RemoveSelectedRule();
-        ruleButtons.Controls.Add(addManual);
-        ruleButtons.Controls.Add(remove);
-        rulesLayout.Controls.Add(ruleButtons, 0, 1);
-        rulesGroup.Controls.Add(rulesLayout);
-
-        var bottom = new FlowLayoutPanel
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 232));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        row.Controls.Add(new Label
         {
-            AutoSize = true,
+            Text = name,
+            AutoEllipsis = true,
             Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(0, 10, 0, 0),
+            Margin = Padding.Empty,
+            TextAlign = ContentAlignment.MiddleLeft,
+            UseMnemonic = false,
+        }, 0, 0);
+
+        IReadOnlyList<AppBehavior> choices = AppBehaviors.ChoicesFor(rule);
+        var behavior = new ComboBox
+        {
+            AccessibleName = name,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Margin = new Padding(4, 0, 4, 0),
         };
-        var cancel = new Button { Text = Loc.T("Common.Cancel"), DialogResult = DialogResult.Cancel, AutoSize = true, MinimumSize = new Size(104, 34) };
-        var save = new Button { Text = Loc.T("Common.Save"), AutoSize = true, MinimumSize = new Size(104, 34) };
-        save.Click += (_, _) => SaveAndClose();
-        bottom.Controls.Add(cancel);
-        bottom.Controls.Add(save);
+        behavior.Items.AddRange(choices.Select(AppBehaviors.Label).ToArray<object>());
+        behavior.SelectedIndex = choices.ToList().IndexOf(AppBehaviors.Of(rule));
+        // Scrolling the list must not change a setting in passing.
+        behavior.MouseWheel += (_, e) => ((HandledMouseEventArgs)e).Handled = !behavior.DroppedDown;
+        behavior.SelectionChangeCommitted += (_, _) =>
+        {
+            AppBehaviors.Apply(rule, choices[behavior.SelectedIndex]);
+            RulesChanged?.Invoke(rules);
+        };
+        row.Controls.Add(behavior, 1, 0);
 
-        root.Controls.Add(general, 0, 0);
-        root.Controls.Add(picker, 0, 1);
-        root.Controls.Add(rulesGroup, 0, 2);
-        root.Controls.Add(bottom, 0, 3);
-        return root;
-    }
-
-    private void ConfigureRuleGrid()
-    {
-        ruleGrid.Columns.Add(new DataGridViewTextBoxColumn
+        var remove = new ThemedButton(theme)
         {
-            DataPropertyName = nameof(WindowRule.Process),
-            HeaderText = Loc.T("Settings.ColProcess"),
-            FillWeight = 120,
-        });
-        ruleGrid.Columns.Add(new DataGridViewComboBoxColumn
+            AccessibleName = Loc.F("Settings.RemoveApp", name),
+            Anchor = AnchorStyles.None,
+            BackColor = theme.Card,
+            Size = new Size(30, 30),
+        };
+        remove.Click += (_, _) => BeginInvoke(() =>
         {
-            DataPropertyName = nameof(WindowRule.Mode),
-            DataSource = RuleModes,
-            HeaderText = Loc.T("Settings.ColMode"),
-            FillWeight = 75,
-            FlatStyle = FlatStyle.Flat,
-        });
-        ruleGrid.Columns.Add(new DataGridViewCheckBoxColumn
-        {
-            DataPropertyName = nameof(WindowRule.IgnoreTitle),
-            HeaderText = Loc.T("Settings.ColShare"),
-            FillWeight = 80,
-        });
-        ruleGrid.Columns.Add(new DataGridViewCheckBoxColumn
-        {
-            DataPropertyName = nameof(WindowRule.HashTitle),
-            HeaderText = Loc.T("Settings.ColHide"),
-            FillWeight = 70,
-        });
-        ruleGrid.DataSource = rules;
-        ruleGrid.DataError += (_, _) => { };
-    }
-
-    private void AddSelectedWindow()
-    {
-        if (openWindows.SelectedItem is not OpenWindowInfo selected)
-            return;
-        WindowRule? existing = rules.FirstOrDefault(rule => string.Equals(
-            rule.Process, selected.Process, StringComparison.OrdinalIgnoreCase));
-        if (existing == null)
-        {
-            existing = new WindowRule { Process = selected.Process };
-            rules.Add(existing);
-        }
-        int index = rules.IndexOf(existing);
-        if (index >= 0)
-        {
-            ruleGrid.ClearSelection();
-            ruleGrid.Rows[index].Selected = true;
-            ruleGrid.FirstDisplayedScrollingRowIndex = index;
-        }
-    }
-
-    private void RemoveSelectedRule()
-    {
-        if (ruleGrid.CurrentRow?.DataBoundItem is WindowRule rule)
             rules.Remove(rule);
+            RebuildExceptions();
+            RulesChanged?.Invoke(rules);
+        });
+        row.Controls.Add(remove, 2, 0);
+        return row;
     }
 
-    private void SaveAndClose()
+    private ContextMenuStrip BuildAddMenu()
     {
-        ruleGrid.EndEdit();
-        if (rules.Any(rule => string.IsNullOrWhiteSpace(rule.Process)))
+        ContextMenuStrip menu = CreateMenu();
+        foreach (OpenApp app in openApps)
         {
-            MessageBox.Show(Loc.T("Settings.RuleNeedsProcess"), "WindowKeeper",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (rules.Any(rule => string.Equals(rule.Process, app.Process, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            menu.Items.Add(EscapeMnemonic(app.Name), null, (_, _) => AddRule(app.Process));
+        }
+        if (menu.Items.Count > 0)
+            menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Loc.T("Settings.BrowseApp"), null, (_, _) => BrowseForApp());
+        return menu;
+    }
+
+    private ContextMenuStrip BuildForgetMenu()
+    {
+        ContextMenuStrip menu = CreateMenu();
+        menu.Items.Add(Loc.T("Settings.ForgetCurrent"), null, (_, _) => ForgetRequested?.Invoke(false));
+        menu.Items.Add(Loc.T("Settings.ForgetAll"), null, (_, _) => ForgetRequested?.Invoke(true));
+        return menu;
+    }
+
+    private void BrowseForApp()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Filter = Loc.T("Settings.BrowseFilter") + "|*.exe",
+            Title = Loc.T("Settings.BrowseTitle"),
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            AddRule(Path.GetFileNameWithoutExtension(dialog.FileName));
+    }
+
+    internal void AddRule(string process)
+    {
+        if (rules.Any(rule => string.Equals(rule.Process, process, StringComparison.OrdinalIgnoreCase)))
             return;
-        }
-
-        target.Enabled = enabled.Checked;
-        target.Language = LanguageCodes[Math.Max(0, language.SelectedIndex)];
-        target.TopLeftThreshold = Decimal.ToInt32(topLeftThreshold.Value);
-        target.MinLifetimeMs = Decimal.ToInt32(minimumLifetimeSeconds.Value * 1_000m);
-        target.MaxAgeDays = Decimal.ToInt32(maximumAgeDays.Value);
-        target.CascadeOffset = Decimal.ToInt32(cascadeOffset.Value);
-        target.Rules = rules.Select(rule => rule.Copy()).ToList();
-        target.Save();
-        DialogResult = DialogResult.OK;
-        Close();
+        var added = new WindowRule { Process = process };
+        AppBehaviors.Apply(added, AppBehavior.SharedPosition);
+        rules.Add(added);
+        RebuildExceptions();
+        RulesChanged?.Invoke(rules);
     }
 
-    private Button? FindButton(string text) =>
-        Descendants(this).OfType<Button>().FirstOrDefault(button => button.Text == text);
+    private string NameOf(string process) => openApps.FirstOrDefault(app => string.Equals(
+        app.Process, process, StringComparison.OrdinalIgnoreCase))?.Name ?? process;
 
-    private static IEnumerable<Control> Descendants(Control root)
+    private Label Caption(string text) => WithFont(new Label
     {
-        foreach (Control child in root.Controls)
-        {
-            yield return child;
-            foreach (Control descendant in Descendants(child))
-                yield return descendant;
-        }
+        Text = text,
+        AutoSize = true,
+        Margin = Padding.Empty,
+    }, "Segoe UI Semibold", 1.05f);
+
+    private ThemedButton FlatButton(string text) => new(theme) { Text = text, AutoSize = true };
+
+    private static ContextMenuStrip CreateMenu()
+    {
+        var menu = new ContextMenuStrip { ShowImageMargin = false, Padding = new Padding(4, 6, 4, 6) };
+        menu.HandleCreated += (_, _) => Win32.RoundCorners(menu.Handle);
+        return menu;
     }
 
-    private static NumericUpDown Number(decimal minimum, decimal maximum, decimal increment) => new()
+    private void ShowMenu(ContextMenuStrip menu, Control below)
     {
-        Minimum = minimum,
-        Maximum = maximum,
-        Increment = increment,
-        Dock = DockStyle.Fill,
-        ThousandsSeparator = true,
-    };
-
-    private static void AddNumberRow(
-        TableLayoutPanel grid, int row, string label, Control input, string suffix)
-    {
-        grid.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
-        grid.Controls.Add(input, 1, row);
-        grid.Controls.Add(new Label { Text = suffix, AutoSize = true, Anchor = AnchorStyles.Left }, 2, row);
+        // Dispose only after the click handler of the chosen item has run.
+        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
+        menu.Show(below, new Point(0, below.Height + 2));
     }
+
+    private static string EscapeMnemonic(string text) => text.Replace("&", "&&", StringComparison.Ordinal);
 }

@@ -84,16 +84,20 @@ internal sealed class AboutForm : Form
         var close = new Button { Text = Loc.T("Common.Close"), AutoSize = true, DialogResult = DialogResult.OK, MinimumSize = new Size(104, 34) };
         var issues = new Button { Text = Loc.T("About.ReportProblem"), AutoSize = true, MinimumSize = new Size(0, 34) };
         issues.Click += (_, _) => OpenUrl("https://github.com/naturian/WindowKeeper/issues/new");
+        var data = new Button { Text = Loc.T("About.OpenData"), AutoSize = true, MinimumSize = new Size(0, 34) };
+        data.Click += (_, _) => OpenFolder(AppPaths.DataDirectory);
         var logs = new Button { Text = Loc.T("About.OpenLogs"), AutoSize = true, MinimumSize = new Size(0, 34) };
-        logs.Click += (_, _) => OpenLogs();
+        logs.Click += (_, _) => OpenFolder(AppPaths.LogDirectory);
         var copy = new Button { Text = Loc.T("About.CopyDiagnostics"), AutoSize = true, MinimumSize = new Size(0, 34) };
         copy.Click += (_, _) => Clipboard.SetText(diagnostics);
         buttons.Controls.Add(close);
         buttons.Controls.Add(issues);
         buttons.Controls.Add(logs);
+        buttons.Controls.Add(data);
         buttons.Controls.Add(copy);
         root.Controls.Add(buttons, 0, 4);
         AcceptButton = close;
+        Shown += (_, _) => close.Select(); // otherwise the report starts out selected
         return root;
     }
 
@@ -130,10 +134,10 @@ internal sealed class AboutForm : Form
         }
     }
 
-    private static void OpenLogs()
+    private static void OpenFolder(string directory)
     {
-        Directory.CreateDirectory(AppPaths.LogDirectory);
-        _ = Process.Start(new ProcessStartInfo(AppPaths.LogDirectory) { UseShellExecute = true });
+        Directory.CreateDirectory(directory);
+        _ = Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
     }
 
     private static void OpenUrl(string url) =>

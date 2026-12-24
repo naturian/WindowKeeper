@@ -336,6 +336,7 @@ internal sealed class KeeperContext : ApplicationContext
     private bool savePending;
     private bool backupOutdated;
     private Form? openDialog;
+    private List<WindowRule> appliedRules;
     private bool enabled;
 
     public KeeperContext() : this(DisplayTopology.CurrentKey)
@@ -354,6 +355,7 @@ internal sealed class KeeperContext : ApplicationContext
         AtomicJsonFile.DeleteStaleTemporaries(AppPaths.SettingsPath);
         AtomicJsonFile.DeleteStaleTemporaries(AppPaths.PositionsPath);
         settings = Settings.Load();
+        appliedRules = CopyRules(settings.Rules);
         Loc.Initialize(settings.Language);
         enabled = settings.Enabled;
         profiles = Load(settings.MaxAgeDays);
@@ -386,6 +388,7 @@ internal sealed class KeeperContext : ApplicationContext
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         tray = CreateTray();
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
         // windows that are already open when WindowKeeper starts (logon race,
         // tool restart) should have their closing position saved as well
@@ -503,6 +506,7 @@ internal sealed class KeeperContext : ApplicationContext
             foreach (TrackedWindow entry in tracked.Values)
                 WindowTrackingPolicy.Protect(entry, now, RearrangeGraceMs);
             AdoptExistingWindows(); // windows opened during the change
+            UpdateTrayIcon(); // the icon size depends on the scaling
         }
         catch (Exception ex)
         {
@@ -935,7 +939,7 @@ internal sealed class KeeperContext : ApplicationContext
 
     // ---- Helpers ------------------------------------------------------------
 
-    private static bool IsNormalWindow(IntPtr hwnd)
+    internal static bool IsNormalWindow(IntPtr hwnd)
     {
         if (!Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
             return false;
@@ -1066,15 +1070,41 @@ internal sealed class KeeperContext : ApplicationContext
 
     private NotifyIcon CreateTray()
     {
+        // Explorer announces a new taskbar with this message, for example
+        // after a crash. Windows withholds it from elevated processes unless
+        // they ask for it, and the icon would stay missing.
+        _ = Win32.ChangeWindowMessageFilter(
+            Win32.RegisterWindowMessage("TaskbarCreated"), 1 /* MSGFLT_ADD */);
         var notifyIcon = new NotifyIcon
         {
-            Icon = LoadTrayIcon(),
-            Text = Loc.T("Tray.Tooltip"),
+            Icon = CreateTrayIcon(),
+            Text = Loc.T(enabled ? "Tray.TooltipEnabled" : "Tray.TooltipDisabled"),
             Visible = true,
             ContextMenuStrip = BuildTrayMenu(),
         };
         notifyIcon.DoubleClick += (_, _) => OpenSettings();
         return notifyIcon;
+    }
+
+    private Icon CreateTrayIcon() =>
+        IconRenderer.CreateTrayIcon(Theme.IsTaskbarLight(), enabled);
+
+    private void UpdateTrayIcon()
+    {
+        Icon? previous = tray.Icon;
+        tray.Icon = CreateTrayIcon();
+        tray.Text = Loc.T(enabled ? "Tray.TooltipEnabled" : "Tray.TooltipDisabled");
+        previous?.Dispose();
+    }
+
+    private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is Microsoft.Win32.UserPreferenceCategory.General
+            or Microsoft.Win32.UserPreferenceCategory.VisualStyle
+            or Microsoft.Win32.UserPreferenceCategory.Color)
+        {
+            UpdateTrayIcon();
+        }
     }
 
     private ContextMenuStrip BuildTrayMenu()
@@ -1088,108 +1118,92 @@ internal sealed class KeeperContext : ApplicationContext
         menu.HandleCreated += (s, _) => Win32.RoundCorners(((ContextMenuStrip)s!).Handle);
         var openSettings = new ToolStripMenuItem(Loc.T("Tray.Settings"));
         openSettings.Click += (_, _) => OpenSettings();
-        enabledItem = new ToolStripMenuItem(Loc.T("Tray.Enabled")) { Checked = enabled, CheckOnClick = true };
-        enabledItem.CheckedChanged += (s, e) =>
-        {
-            enabled = enabledItem.Checked;
-            settings.Enabled = enabled;
-            settings.Save();
-            if (enabled)
-                AdoptExistingWindows(); // windows opened in the meantime
-        };
-        var forgetCurrent = new ToolStripMenuItem(Loc.T("Tray.ForgetCurrent"));
-        forgetCurrent.Click += (s, e) =>
-        {
-            saved.Clear();
-            Save();
-        };
-        var forgetAll = new ToolStripMenuItem(Loc.T("Tray.ForgetAll"));
-        forgetAll.Click += (s, e) =>
-        {
-            if (MessageBox.Show(Loc.T("Tray.ForgetAllConfirm"), "WindowKeeper",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-            {
-                return;
-            }
-            profiles.Clear();
-            saved = new Dictionary<string, Placement>();
-            profiles[activeProfile] = saved;
-            Save();
-        };
-        var openData = new ToolStripMenuItem(Loc.T("Tray.OpenData"));
-        openData.Click += (s, e) =>
-        {
-            string dataDirectory = AppPaths.DataDirectory;
-            Directory.CreateDirectory(dataDirectory);
-            _ = Process.Start(new ProcessStartInfo(dataDirectory) { UseShellExecute = true });
-        };
-        var about = new ToolStripMenuItem(Loc.T("Tray.About"));
-        about.Click += (_, _) => OpenAbout();
-        var advanced = new ToolStripMenuItem(Loc.T("Tray.Advanced"));
-        advanced.DropDownItems.Add(forgetCurrent);
-        advanced.DropDownItems.Add(forgetAll);
-        advanced.DropDownItems.Add(new ToolStripSeparator());
-        advanced.DropDownItems.Add(openData);
-        advanced.DropDownItems.Add(about);
+        enabledItem = new ToolStripMenuItem(Loc.T("Settings.Enable")) { Checked = enabled };
+        enabledItem.Click += (_, _) => SetEnabled(!enabled);
         var exit = new ToolStripMenuItem(Loc.T("Tray.Exit"));
         exit.Click += (s, e) => ExitThread();
-        menu.Items.Add(openSettings);
         menu.Items.Add(enabledItem);
-        menu.Items.Add(advanced);
+        menu.Items.Add(openSettings);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exit);
         return menu;
     }
 
-    // Applies a changed UI language without restarting: the tray menu is the
-    // only long-lived surface, dialogs pick up strings when they are opened
-    private void RefreshTrayLanguage()
+    private void SetEnabled(bool value)
     {
-        Loc.Initialize(settings.Language);
-        ContextMenuStrip? previous = tray.ContextMenuStrip;
-        tray.ContextMenuStrip = BuildTrayMenu();
-        tray.Text = Loc.T("Tray.Tooltip");
-        previous?.Dispose();
+        if (enabled == value)
+            return;
+        enabled = value;
+        settings.Enabled = value;
+        settings.Save();
+        enabledItem.Checked = value;
+        (openDialog as SettingsForm)?.ShowEnabled(value);
+        UpdateTrayIcon();
+        if (value)
+            AdoptExistingWindows(); // windows opened in the meantime
+    }
+
+    private void ForgetPositions(IWin32Window owner, bool everyDisplaySetup)
+    {
+        string question = Loc.T(everyDisplaySetup ? "Forget.AllConfirm" : "Forget.CurrentConfirm");
+        if (MessageBox.Show(owner, question, "WindowKeeper",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+        if (everyDisplaySetup)
+        {
+            profiles.Clear();
+            profiles[activeProfile] = saved;
+        }
+        saved.Clear();
+        Save();
     }
 
     private void OpenSettings()
     {
-        List<WindowRule> previousRules = settings.Rules;
         using (var form = new SettingsForm(settings, WindowCatalog.Capture()))
         {
-            if (ShowSingleDialog(form) != DialogResult.OK)
-                return;
+            form.EnabledChangedByUser += SetEnabled;
+            form.RulesChanged += ApplyRules;
+            form.ForgetRequested += everyDisplaySetup => ForgetPositions(form, everyDisplaySetup);
+            form.AboutRequested += ShowAbout;
+            _ = ShowSingleDialog(form);
         }
-
-        settings.Normalize();
-        RefreshTrayLanguage();
-        enabled = settings.Enabled;
-        enabledItem.Checked = enabled;
-        ProfileStore.Prune(profiles, settings.MaxAgeDays, activeProfile);
+        // Combines stored positions, which cannot be undone. Waiting until the
+        // window closes leaves room to correct a wrong choice.
         ApplyTitleRules();
+    }
+
+    private void ApplyRules(IReadOnlyList<WindowRule> rules)
+    {
+        settings.Rules = CopyRules(rules);
+        settings.Save();
         // Windows of unaffected processes keep their state; re-adopting them
         // would confuse primary and cascaded windows.
         foreach (var (hwnd, entry) in tracked.ToList())
         {
             string process = WindowKey.ProcessOf(entry.Key);
             if (!WindowRule.SameBehavior(
-                previousRules.LastOrDefault(rule => string.Equals(
+                appliedRules.LastOrDefault(rule => string.Equals(
                     rule.Process, process, StringComparison.OrdinalIgnoreCase)),
                 settings.RuleFor(process)))
             {
                 tracked.Remove(hwnd);
             }
         }
+        appliedRules = CopyRules(settings.Rules);
         AdoptExistingWindows();
-        Save();
     }
 
-    private void OpenAbout()
+    private static List<WindowRule> CopyRules(IEnumerable<WindowRule> rules) =>
+        rules.Select(rule => rule.Copy()).ToList();
+
+    private void ShowAbout(IWin32Window owner)
     {
-        string diagnostics = Diagnostics.Build(
-            profiles.Count, saved.Count, settings.Rules.Count);
-        using var form = new AboutForm(diagnostics);
-        _ = ShowSingleDialog(form);
+        using var form = new AboutForm(Diagnostics.Build(
+            profiles.Count, saved.Count, settings.Rules.Count));
+        _ = form.ShowDialog(owner);
     }
 
     // The tray icon keeps reacting while a dialog is open. A second settings
@@ -1212,21 +1226,9 @@ internal sealed class KeeperContext : ApplicationContext
         }
     }
 
-    private static Icon LoadTrayIcon()
-    {
-        try
-        {
-            return Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-        }
-        catch
-        {
-            return SystemIcons.Application;
-        }
-    }
-
     private void Toggle()
     {
-        enabledItem.Checked = !enabledItem.Checked; // also updates "enabled" via CheckedChanged
+        SetEnabled(!enabled);
         tray.ShowBalloonTip(1500, "WindowKeeper",
             Loc.T(enabled ? "Tray.BalloonEnabled" : "Tray.BalloonDisabled"), ToolTipIcon.Info);
     }
@@ -1235,6 +1237,7 @@ internal sealed class KeeperContext : ApplicationContext
     {
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
         Microsoft.Win32.SystemEvents.SessionEnding -= OnSessionEnding;
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         trackingTimer.Stop();
@@ -1419,6 +1422,7 @@ internal static class Win32
     [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterShellHookWindow(IntPtr hWnd);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool DeregisterShellHookWindow(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern uint RegisterWindowMessage(string msg);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool ChangeWindowMessageFilter(uint message, uint flag);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mod, uint vk);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);

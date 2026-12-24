@@ -1,26 +1,42 @@
 Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = 'Stop'
 
-$targetFile = "$env:USERPROFILE\Documents\WindowKeeper\icon.ico"
+$targetFile = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\icon.ico'))
 $sizes = 16, 20, 24, 32, 48, 64, 128, 256
 $pngs = @()
+
+# Same geometry as IconRenderer.cs, based on a 16-unit grid and rounded to
+# whole pixels. The colors are readable on light and dark backgrounds.
+function Get-Pixels([int]$units, [int]$size) {
+    [Math]::Max(1, [int][Math]::Round($units * $size / 16.0, [MidpointRounding]::ToZero))
+}
 
 foreach ($sz in $sizes) {
     $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $s = $sz / 16.0
 
-    # window frame with title bar (white, matching Windows 11 tray icons)
-    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [float](1.4 * $s))
-    $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawRectangle($pen, [float](1.5 * $s), [float](2.5 * $s), [float](13.0 * $s), [float](11.0 * $s))
-    $g.DrawLine($pen, [float](1.5 * $s), [float](5.5 * $s), [float](14.5 * $s), [float](5.5 * $s))
+    # four corner marks
+    $near = Get-Pixels 1 $sz
+    $arm = Get-Pixels 4 $sz
+    $thick = Get-Pixels 2 $sz
+    $farArm = $sz - $near - $arm
+    $farEdge = $sz - $near - $thick
+    $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 128, 128, 128))
+    foreach ($x in $near, $farArm) {
+        foreach ($y in $near, $farEdge) { $g.FillRectangle($brush, $x, $y, $arm, $thick) }
+    }
+    foreach ($x in $near, $farEdge) {
+        foreach ($y in $near, $farArm) { $g.FillRectangle($brush, $x, $y, $thick, $arm) }
+    }
+    $brush.Dispose()
 
-    # accent-colored position dot in the middle of the client area
-    $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 76, 194, 255))
-    $radius = 2.4 * $s
-    $g.FillEllipse($brush, [float](8.0 * $s - $radius), [float](9.5 * $s - $radius), [float](2 * $radius), [float](2 * $radius))
+    # the window in its place
+    $width = Get-Pixels 6 $sz
+    if (($sz - $width) % 2 -ne 0) { $width++ }
+    $offset = ($sz - $width) / 2
+    $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 43, 136, 216))
+    $g.FillRectangle($brush, $offset, $offset, $width, $width)
+    $brush.Dispose()
 
     $g.Dispose()
     $ms = New-Object System.IO.MemoryStream

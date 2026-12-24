@@ -1,30 +1,26 @@
+using System.ComponentModel;
 using System.Diagnostics;
-using System.Text;
 
 namespace WindowKeeper;
 
 internal static class WindowCatalog
 {
-    public static IReadOnlyList<OpenWindowInfo> Capture()
+    // Applications that currently have a window WindowKeeper would handle.
+    public static IReadOnlyList<OpenApp> Capture()
     {
-        var windows = new List<OpenWindowInfo>();
+        var apps = new Dictionary<string, OpenApp>(StringComparer.OrdinalIgnoreCase);
         Win32.EnumWindows((hwnd, _) =>
         {
             try
             {
-                if (!Win32.IsWindowVisible(hwnd))
+                if (!KeeperContext.IsNormalWindow(hwnd))
                     return true;
-
-                string title = TitleOf(hwnd);
-                if (string.IsNullOrWhiteSpace(title))
-                    return true;
-
                 uint threadId = Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-                if (threadId == 0 || pid == 0 || pid == Environment.ProcessId)
+                if (threadId == 0)
                     return true;
-
                 using Process process = Process.GetProcessById((int)pid);
-                windows.Add(new OpenWindowInfo(process.ProcessName, title));
+                if (!apps.ContainsKey(process.ProcessName))
+                    apps[process.ProcessName] = new OpenApp(process.ProcessName, DisplayName(process));
             }
             catch
             {
@@ -33,18 +29,21 @@ internal static class WindowCatalog
             return true;
         }, IntPtr.Zero);
 
-        return windows
-            .DistinctBy(window => (window.Process.ToUpperInvariant(), window.Title))
-            .OrderBy(window => window.Process, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(window => window.Title, StringComparer.CurrentCultureIgnoreCase)
+        return apps.Values
+            .OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
     }
 
-    private static string TitleOf(IntPtr hwnd)
+    private static string DisplayName(Process process)
     {
-        int length = Math.Clamp(Win32.GetWindowTextLength(hwnd), 0, 32_767);
-        var buffer = new StringBuilder(length + 1);
-        _ = Win32.GetWindowText(hwnd, buffer, buffer.Capacity);
-        return buffer.ToString();
+        try
+        {
+            string? description = process.MainModule?.FileVersionInfo.FileDescription?.Trim();
+            return string.IsNullOrEmpty(description) ? process.ProcessName : description;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or FileNotFoundException)
+        {
+            return process.ProcessName;
+        }
     }
 }
