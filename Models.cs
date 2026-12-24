@@ -18,6 +18,9 @@ internal sealed class TrackedWindow
     public int CascadeSlot;
     public long OpenedAt;
     public bool UserMoved;
+    // Position the user did not choose, see WindowTrackingPolicy.Protect
+    public Placement? Baseline;
+    public long SettledAt;
 }
 
 internal sealed class WindowRule
@@ -34,6 +37,16 @@ internal sealed class WindowRule
         IgnoreTitle = IgnoreTitle,
         HashTitle = HashTitle,
     };
+
+    // A missing rule is equivalent to one with default values.
+    public static bool SameBehavior(WindowRule? first, WindowRule? second)
+    {
+        first ??= new WindowRule();
+        second ??= new WindowRule();
+        return first.Mode == second.Mode
+            && first.IgnoreTitle == second.IgnoreTitle
+            && first.HashTitle == second.HashTitle;
+    }
 }
 
 internal sealed record OpenWindowInfo(string Process, string Title)

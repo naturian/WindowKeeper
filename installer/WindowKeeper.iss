@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.4.3"
+  #define MyAppVersion "2.5.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\publish-sc"

@@ -10,17 +10,13 @@ internal sealed class Settings
     public int CascadeOffset { get; set; } = 32;
     public List<WindowRule> Rules { get; set; } = [];
 
-    internal static readonly string SettingsPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowKeeper", "settings.json");
-
     public static Settings Load()
     {
         try
         {
-            Settings loaded = AtomicJsonFile.Read<Settings>(SettingsPath) ?? new Settings();
+            Settings loaded = AtomicJsonFile.Read<Settings>(AppPaths.SettingsPath) ?? new Settings();
             loaded.Normalize();
-            if (!File.Exists(SettingsPath))
+            if (!File.Exists(AppPaths.SettingsPath))
                 loaded.Save();
             return loaded;
         }
@@ -36,7 +32,7 @@ internal sealed class Settings
         try
         {
             Normalize();
-            AtomicJsonFile.Write(SettingsPath, this);
+            AtomicJsonFile.Write(AppPaths.SettingsPath, this);
         }
         catch (Exception ex)
         {

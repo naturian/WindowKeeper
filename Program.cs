@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace WindowKeeper;
@@ -283,19 +282,23 @@ internal static class Installer
             return;
         }
 
-        string commandDirectory = InstallDirectory.Replace("\"", "\"\"");
-        var cleanup = new ProcessStartInfo
-        {
-            FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-        cleanup.ArgumentList.Add("/d");
-        cleanup.ArgumentList.Add("/c");
-        cleanup.ArgumentList.Add($"ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{commandDirectory}\"");
-        _ = Process.Start(cleanup);
+        _ = Process.Start(CreateCleanupCommand(InstallDirectory));
     }
+
+    // Deletes the directory after this process has exited. The command line is
+    // built by hand: cmd.exe does not understand the backslash-escaped quotes
+    // that ProcessStartInfo.ArgumentList produces, and /s strips exactly the
+    // outer pair of quotes.
+    internal static ProcessStartInfo CreateCleanupCommand(string directory) => new()
+    {
+        FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+        Arguments = $"/d /s /c \"ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{directory}\"\"",
+        // The directory cannot be removed while it is the current one.
+        WorkingDirectory = Environment.SystemDirectory,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        WindowStyle = ProcessWindowStyle.Hidden,
+    };
 }
 
 internal sealed class KeeperContext : ApplicationContext
@@ -308,9 +311,12 @@ internal sealed class KeeperContext : ApplicationContext
     // Threshold, minimum lifetime and entry expiry are user-configurable —
     // see the Settings class and settings.json.
 
-    private static readonly string DataPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowKeeper", "positions.json");
+    // Displays, taskbar and windows need a moment to settle after a change.
+    private const int DisplaySettleMs = 1_500;
+    // Windows may keep rearranging windows for a while after that.
+    private const int RearrangeGraceMs = 10_000;
+    // How long a notification may take that our own hide/show caused.
+    private const int OwnShowTimeoutMs = 1_000;
 
     private readonly Settings settings;
     private readonly HookWindow hook;
@@ -323,16 +329,38 @@ internal sealed class KeeperContext : ApplicationContext
     private Dictionary<string, Placement> saved = null!; // active profile
     private string activeProfile = "";
     private readonly Dictionary<IntPtr, TrackedWindow> tracked = new();
-    private readonly HashSet<IntPtr> immediateCorrections = [];
+    private readonly Dictionary<IntPtr, long> ownShows = new();
+    private readonly System.Windows.Forms.Timer displaySettleTimer;
+    private readonly Func<string> currentProfileKey;
+    private bool displayChanging;
+    private bool savePending;
+    private bool backupOutdated;
+    private Form? openDialog;
     private bool enabled;
 
-    public KeeperContext()
+    public KeeperContext() : this(DisplayTopology.CurrentKey)
     {
+    }
+
+    internal KeeperContext(Func<string> profileKeySource)
+    {
+        currentProfileKey = profileKeySource;
+        // SystemEvents raises its events on a thread of its own unless a
+        // synchronization context exists when subscribing. All state here
+        // belongs to the UI thread.
+        if (SynchronizationContext.Current is not WindowsFormsSynchronizationContext)
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+
+        AtomicJsonFile.DeleteStaleTemporaries(AppPaths.SettingsPath);
+        AtomicJsonFile.DeleteStaleTemporaries(AppPaths.PositionsPath);
         settings = Settings.Load();
         Loc.Initialize(settings.Language);
         enabled = settings.Enabled;
         profiles = Load(settings.MaxAgeDays);
-        activeProfile = ProfileKey();
+        if (ProfileStore.MergeEquivalentProfiles(profiles))
+            Save();
+        ApplyTitleRules();
+        activeProfile = currentProfileKey();
         if (!profiles.TryGetValue(activeProfile, out Dictionary<string, Placement>? activeSaved))
         {
             activeSaved = new Dictionary<string, Placement>();
@@ -349,6 +377,8 @@ internal sealed class KeeperContext : ApplicationContext
         trackingTimer = new System.Windows.Forms.Timer { Interval = TrackingIntervalMs };
         trackingTimer.Tick += (s, e) => UpdateTracked();
         trackingTimer.Start();
+        displaySettleTimer = new System.Windows.Forms.Timer { Interval = DisplaySettleMs };
+        displaySettleTimer.Tick += (s, e) => CompleteDisplayChange();
 
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
         Microsoft.Win32.SystemEvents.SessionEnding += OnSessionEnding;
@@ -366,18 +396,22 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void AdoptExistingWindows()
     {
+        if (!IsDisplaySettled())
+            return; // repeated once the displays have settled
+        var found = new List<(IntPtr Hwnd, string Key, Placement Placement)>();
         try
         {
             Win32.EnumWindows((hwnd, _) =>
             {
                 try
                 {
-                    if (IsNormalWindow(hwnd))
+                    if (!tracked.ContainsKey(hwnd) && IsNormalWindow(hwnd))
                     {
                         string key = KeyFor(hwnd);
-                        var rule = settings.RuleFor(ProcessOf(key));
-                        if (!IsMode(rule, "ignore") && !IsMode(rule, "center"))
-                            Track(hwnd, key);
+                        var rule = settings.RuleFor(WindowKey.ProcessOf(key));
+                        Placement? placement = CurrentPlacement(hwnd);
+                        if (placement != null && !IsMode(rule, "ignore") && !IsMode(rule, "center"))
+                            found.Add((hwnd, key, placement));
                     }
                 }
                 catch
@@ -389,40 +423,86 @@ internal sealed class KeeperContext : ApplicationContext
         catch
         {
         }
+
+        foreach (var group in found.GroupBy(window => window.Key))
+        {
+            foreach (var window in WindowTrackingPolicy.PrimaryFirst(
+                group, window => window.Placement, saved.GetValueOrDefault(group.Key)))
+            {
+                TrackUnpositioned(window.Hwnd, window.Key, RearrangeGraceMs);
+            }
+        }
     }
 
-    private static string ProcessOf(string key) => key[..key.IndexOf('|')];
+    // Tracks a window that WindowKeeper did not place itself. Its present
+    // position is only a starting point and must not replace a saved one.
+    private void TrackUnpositioned(IntPtr hwnd, string key, int settlingMs)
+    {
+        bool isNew = !tracked.ContainsKey(hwnd);
+        TrackedWindow? entry = Track(hwnd, key);
+        if (isNew && entry != null)
+            WindowTrackingPolicy.Protect(entry, Environment.TickCount64, settlingMs);
+    }
 
     private static bool IsMode(WindowRule? rule, string mode) =>
         rule != null && string.Equals(rule.Mode, mode, StringComparison.OrdinalIgnoreCase);
 
     // ---- Profiles per monitor configuration ---------------------------------
 
-    internal static string ProfileKey() =>
-        string.Join(";", Screen.AllScreens
-            .Select(s => $"{s.DeviceName}:{s.Bounds.Width}x{s.Bounds.Height}@{s.Bounds.X},{s.Bounds.Y}" +
-                $":work={s.WorkingArea.X},{s.WorkingArea.Y},{s.WorkingArea.Width}x{s.WorkingArea.Height}" +
-                $":dpi={Win32.DpiForScreen(s)}")
-            .OrderBy(x => x, StringComparer.Ordinal));
+    private void OnDisplayChanged(object? sender, EventArgs e) => BeginDisplayChange();
 
-    private void OnDisplayChanged(object? sender, EventArgs e)
+    // From here on, positions read from windows no longer belong to the active
+    // profile. Nothing is read or moved until the displays have settled.
+    private void BeginDisplayChange()
+    {
+        displayChanging = true;
+        displaySettleTimer.Stop();
+        displaySettleTimer.Start();
+    }
+
+    // Windows rearranges windows before it announces the change, so every
+    // reading of positions has to verify the configuration first.
+    private bool IsDisplaySettled()
+    {
+        if (displayChanging)
+            return false;
+        if (currentProfileKey() == activeProfile)
+            return true;
+        BeginDisplayChange();
+        return false;
+    }
+
+    private void CompleteDisplayChange()
     {
         try
         {
-            string profile = ProfileKey();
-            if (profile == activeProfile)
-                return;
-            Save(); // persist the profile we are leaving
-            activeProfile = profile;
-            if (!profiles.TryGetValue(profile, out Dictionary<string, Placement>? profileSaved))
+            string profile = currentProfileKey();
+            if (profile.Length == 0)
+                return; // no display attached; the timer keeps checking
+
+            displaySettleTimer.Stop();
+            displayChanging = false;
+            // Last positions read before the change still belong to the
+            // profile we are leaving.
+            RememberTracked();
+            Save();
+
+            if (profile != activeProfile)
             {
-                profileSaved = new Dictionary<string, Placement>();
-                profiles[profile] = profileSaved;
+                activeProfile = profile;
+                if (!profiles.TryGetValue(profile, out Dictionary<string, Placement>? profileSaved))
+                {
+                    profileSaved = new Dictionary<string, Placement>();
+                    profiles[profile] = profileSaved;
+                }
+                saved = profileSaved;
             }
-            saved = profileSaved;
-            // Refresh immediately so a window closed before the next timer tick
-            // cannot write coordinates from the previous display profile.
+
             RefreshTrackedPlacements();
+            long now = Environment.TickCount64;
+            foreach (TrackedWindow entry in tracked.Values)
+                WindowTrackingPolicy.Protect(entry, now, RearrangeGraceMs);
+            AdoptExistingWindows(); // windows opened during the change
         }
         catch (Exception ex)
         {
@@ -451,11 +531,12 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void RefreshTrackedPlacements()
     {
+        long now = Environment.TickCount64;
         foreach (var (hwnd, entry) in tracked)
         {
             Placement? placement = CurrentPlacement(hwnd);
             if (placement != null)
-                entry.Last = placement;
+                WindowTrackingPolicy.Observe(entry, placement, now);
         }
     }
 
@@ -463,19 +544,17 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void OnWindowCreated(IntPtr hwnd)
     {
-        if (!enabled || !immediateCorrections.Add(hwnd))
+        // Hiding and re-showing a window makes the shell report it as new.
+        // Reacting to that could repeat the correction forever.
+        if (ownShows.Remove(hwnd, out long shownAt)
+            && Environment.TickCount64 - shownAt < OwnShowTimeoutMs)
+        {
             return;
-        try
-        {
-            // Immediately: the window has only just become visible. The guard
-            // prevents a hide/show cycle from re-entering this correction for
-            // the same HWND through another shell notification.
-            CorrectImmediately(hwnd);
         }
-        finally
-        {
-            immediateCorrections.Remove(hwnd);
-        }
+        if (!enabled)
+            return;
+        // Immediately: the window has only just become visible.
+        CorrectImmediately(hwnd);
         // delayed passes as a safety net (MMC repositions itself late)
         Delay(FirstPassMs, () => CheckWindow(hwnd));
         Delay(SecondPassMs, () => CheckWindow(hwnd));
@@ -485,17 +564,8 @@ internal sealed class KeeperContext : ApplicationContext
     {
         try
         {
-            if (!IsNormalWindow(hwnd))
+            if (!IsDisplaySettled() || !IsNormalWindow(hwnd))
                 return;
-            if (Win32.IsIconic(hwnd) || Win32.IsZoomed(hwnd))
-                return;
-            if (!Win32.GetWindowRect(hwnd, out var r))
-                return;
-            var work = Screen.FromHandle(hwnd).WorkingArea;
-            bool topLeft = PlacementGeometry.IsNearTopLeft(
-                Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom),
-                work,
-                settings.TopLeftThreshold);
 
             // Saved positions apply everywhere — including windows that center
             // themselves or open beyond the threshold. The title may still be
@@ -503,7 +573,7 @@ internal sealed class KeeperContext : ApplicationContext
             // top-left openers a unique process|class match resolves the
             // target anyway.
             string key = KeyFor(hwnd);
-            var rule = settings.RuleFor(ProcessOf(key));
+            var rule = settings.RuleFor(WindowKey.ProcessOf(key));
             if (IsMode(rule, "ignore"))
                 return;
             if (IsMode(rule, "center"))
@@ -511,6 +581,18 @@ internal sealed class KeeperContext : ApplicationContext
                 Center(hwnd, hideDuringMove: true);
                 return; // always centered, never remembered
             }
+            if (Win32.IsIconic(hwnd) || Win32.IsZoomed(hwnd))
+            {
+                TrackUnpositioned(hwnd, key, SecondPassMs);
+                return;
+            }
+            if (!Win32.GetWindowRect(hwnd, out var r))
+                return;
+            bool topLeft = PlacementGeometry.IsNearTopLeft(
+                Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom),
+                Screen.FromHandle(hwnd).WorkingArea,
+                settings.TopLeftThreshold);
+
             TrackedWindow? entry = Track(hwnd, key);
             if (entry == null)
                 return;
@@ -520,7 +602,7 @@ internal sealed class KeeperContext : ApplicationContext
             {
                 if (!saved.TryGetValue(key, out target) && topLeft)
                 {
-                    string prefix = key[..(key.LastIndexOf('|') + 1)];
+                    string prefix = WindowKey.FamilyPrefix(key);
                     var matches = saved
                         .Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal))
                         .Take(2).ToList();
@@ -543,12 +625,11 @@ internal sealed class KeeperContext : ApplicationContext
             {
                 if (target.Maximized)
                     return; // maximizing is handled by the delayed pass
-                if (r.Left != target.X || r.Top != target.Y)
-                {
-                    Win32.ShowWindow(hwnd, Win32.SW_HIDE);
-                    Apply(hwnd, target);
-                    Win32.ShowWindow(hwnd, Win32.SW_SHOWNA);
-                }
+                // Both sides in workspace coordinates; GetWindowRect would
+                // differ whenever the taskbar is at the top or left.
+                Placement? current = CurrentPlacement(hwnd);
+                if (current == null || current.X != target.X || current.Y != target.Y)
+                    MoveHidden(hwnd, () => Apply(hwnd, target));
             }
             else if (topLeft)
             {
@@ -582,20 +663,11 @@ internal sealed class KeeperContext : ApplicationContext
             return;
         try
         {
-            if (!IsNormalWindow(hwnd))
+            if (!IsDisplaySettled() || !IsNormalWindow(hwnd))
                 return;
-            if (Win32.IsIconic(hwnd) || Win32.IsZoomed(hwnd))
-                return;
-            if (!Win32.GetWindowRect(hwnd, out var r))
-                return;
-            var work = Screen.FromHandle(hwnd).WorkingArea;
-            bool topLeft = PlacementGeometry.IsNearTopLeft(
-                Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom),
-                work,
-                settings.TopLeftThreshold);
 
             string key = KeyFor(hwnd);
-            var rule = settings.RuleFor(ProcessOf(key));
+            var rule = settings.RuleFor(WindowKey.ProcessOf(key));
             if (IsMode(rule, "ignore"))
                 return;
             if (IsMode(rule, "center"))
@@ -603,6 +675,18 @@ internal sealed class KeeperContext : ApplicationContext
                 Center(hwnd);
                 return;
             }
+            if (Win32.IsIconic(hwnd) || Win32.IsZoomed(hwnd))
+            {
+                TrackUnpositioned(hwnd, key, SecondPassMs);
+                return;
+            }
+            if (!Win32.GetWindowRect(hwnd, out var r))
+                return;
+            bool topLeft = PlacementGeometry.IsNearTopLeft(
+                Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom),
+                Screen.FromHandle(hwnd).WorkingArea,
+                settings.TopLeftThreshold);
+
             TrackedWindow? entry = Track(hwnd, key);
             if (entry == null)
                 return;
@@ -643,6 +727,9 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void OnWindowDestroyed(IntPtr hwnd)
     {
+        // Our own hide/show is reported as destroyed as well.
+        if (Win32.IsWindow(hwnd) && Win32.IsWindowVisible(hwnd))
+            return;
         if (tracked.Remove(hwnd, out var entry) && ShouldRemember(entry))
         {
             Remember(entry);
@@ -669,12 +756,13 @@ internal sealed class KeeperContext : ApplicationContext
     // would be lost if the window is closed faster than the timer samples
     private void OnWindowMoved(IntPtr hwnd)
     {
-        if (tracked.TryGetValue(hwnd, out var entry))
+        if (tracked.TryGetValue(hwnd, out var entry) && IsDisplaySettled())
         {
             var p = CurrentPlacement(hwnd);
             if (p != null)
             {
                 entry.Last = p;
+                entry.Baseline = null;
                 entry.UserMoved = true; // MOVESIZEEND fires for interactive moves only
             }
         }
@@ -696,7 +784,7 @@ internal sealed class KeeperContext : ApplicationContext
                     entry.CascadeSlot = NextCascadeSlot(hwnd, key);
                 entry.AssignedTarget = null;
             }
-            entry.Last = p;
+            WindowTrackingPolicy.Observe(entry, p, Environment.TickCount64);
             return entry;
         }
 
@@ -738,12 +826,21 @@ internal sealed class KeeperContext : ApplicationContext
         _ = WindowTrackingPolicy.TryRemember(saved, entry, DateTimeOffset.UtcNow);
     }
 
-    private static bool Differs(Placement a, Placement b) =>
-        a.X != b.X || a.Y != b.Y || a.Width != b.Width || a.Height != b.Height || a.Maximized != b.Maximized;
+    private void RememberTracked()
+    {
+        foreach (TrackedWindow entry in tracked.Values)
+        {
+            if (ShouldRemember(entry))
+                Remember(entry);
+        }
+    }
 
     private void UpdateTracked()
     {
+        if (!IsDisplaySettled())
+            return;
         bool changed = false;
+        long now = Environment.TickCount64;
         foreach (var (hwnd, entry) in tracked.ToList())
         {
             if (!Win32.IsWindow(hwnd))
@@ -758,17 +855,16 @@ internal sealed class KeeperContext : ApplicationContext
             }
             var p = CurrentPlacement(hwnd);
             if (p != null)
-                entry.Last = p;
+                WindowTrackingPolicy.Observe(entry, p, now);
             // flush open windows into the store as well, so a hard kill of
             // this process (task restart, crash) loses nothing
-            if (ShouldRemember(entry)
-                && (!saved.TryGetValue(entry.Key, out var current) || Differs(current, entry.Last)))
+            if (ShouldRemember(entry) && WindowTrackingPolicy.NeedsFlush(saved, entry, now))
             {
                 Remember(entry);
                 changed = true;
             }
         }
-        if (changed)
+        if (changed || savePending)
             Save();
     }
 
@@ -790,7 +886,7 @@ internal sealed class KeeperContext : ApplicationContext
         Win32.SetWindowPlacement(hwnd, ref wp);
     }
 
-    private static bool Center(IntPtr hwnd, bool hideDuringMove = false)
+    private bool Center(IntPtr hwnd, bool hideDuringMove = false)
     {
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd))
             return false;
@@ -805,14 +901,36 @@ internal sealed class KeeperContext : ApplicationContext
         if (!PlacementGeometry.NeedsMove(window, target))
             return false;
 
-        if (hideDuringMove)
-            Win32.ShowWindow(hwnd, Win32.SW_HIDE);
-        bool moved = Win32.SetWindowPos(hwnd, IntPtr.Zero,
+        void Move() => Win32.SetWindowPos(hwnd, IntPtr.Zero,
             target.X, target.Y, 0, 0,
             Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
         if (hideDuringMove)
+            MoveHidden(hwnd, Move);
+        else
+            Move();
+        return true;
+    }
+
+    // Hides the window while it moves, so that the open animation plays at
+    // the target position.
+    private void MoveHidden(IntPtr hwnd, Action move)
+    {
+        long now = Environment.TickCount64;
+        foreach (var (other, shownAt) in ownShows.ToList())
+        {
+            if (now - shownAt >= OwnShowTimeoutMs)
+                ownShows.Remove(other); // the notification never arrived
+        }
+        ownShows[hwnd] = now;
+        Win32.ShowWindow(hwnd, Win32.SW_HIDE);
+        try
+        {
+            move();
+        }
+        finally
+        {
             Win32.ShowWindow(hwnd, Win32.SW_SHOWNA);
-        return moved;
+        }
     }
 
     // ---- Helpers ------------------------------------------------------------
@@ -845,11 +963,7 @@ internal sealed class KeeperContext : ApplicationContext
         catch
         {
         }
-        var rule = settings.RuleFor(process);
-        string title = rule?.IgnoreTitle == true ? "" : WindowTitle(hwnd);
-        if (rule?.HashTitle == true && title.Length > 0)
-            title = "sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(title)));
-        return process + "|" + ClassName(hwnd) + "|" + title;
+        return WindowKey.Build(process, ClassName(hwnd), WindowTitle(hwnd), settings.RuleFor(process));
     }
 
     private static Placement? CurrentPlacement(IntPtr hwnd)
@@ -907,10 +1021,11 @@ internal sealed class KeeperContext : ApplicationContext
     {
         try
         {
-            var profiles = AtomicJsonFile.Read<Dictionary<string, Dictionary<string, Placement>>>(DataPath);
+            var profiles = AtomicJsonFile.Read<Dictionary<string, Dictionary<string, Placement>>>(
+                AppPaths.PositionsPath);
             if (profiles != null)
             {
-                Prune(profiles, maxAgeDays);
+                ProfileStore.Prune(profiles, maxAgeDays);
                 return profiles;
             }
         }
@@ -921,38 +1036,30 @@ internal sealed class KeeperContext : ApplicationContext
         return new Dictionary<string, Dictionary<string, Placement>>();
     }
 
-    // Drop entries that have not been used in a long time; entries from
-    // files predating the LastUsed field get a fresh grace period.
-    private static void Prune(Dictionary<string, Dictionary<string, Placement>> profiles, int maxAgeDays)
-    {
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-maxAgeDays);
-        foreach (var profile in profiles.Values)
-        {
-            foreach (var (key, p) in profile.ToList())
-            {
-                if (p.LastUsed == default)
-                    p.LastUsed = DateTimeOffset.UtcNow;
-                else if (p.LastUsed < cutoff)
-                    profile.Remove(key);
-            }
-        }
-        foreach (var (name, profile) in profiles.ToList())
-        {
-            if (profile.Count == 0)
-                profiles.Remove(name);
-        }
-    }
-
     private void Save()
     {
         try
         {
-            AtomicJsonFile.Write(DataPath, profiles);
+            AtomicJsonFile.Write(AppPaths.PositionsPath, profiles);
+            savePending = false;
+            if (backupOutdated)
+                AtomicJsonFile.DeleteBackup(AppPaths.PositionsPath);
+            backupOutdated = false;
         }
         catch (Exception ex)
         {
+            savePending = true; // the tracking timer tries again
             AppLog.Error(ex);
         }
+    }
+
+    // Titles hidden by a rule must disappear from the backup file as well.
+    private void ApplyTitleRules()
+    {
+        if (!ProfileStore.ApplyTitleRules(profiles, settings.RuleFor))
+            return;
+        backupOutdated = true;
+        Save();
     }
 
     // ---- Tray & lifecycle ---------------------------------------------------
@@ -987,6 +1094,8 @@ internal sealed class KeeperContext : ApplicationContext
             enabled = enabledItem.Checked;
             settings.Enabled = enabled;
             settings.Save();
+            if (enabled)
+                AdoptExistingWindows(); // windows opened in the meantime
         };
         var forgetCurrent = new ToolStripMenuItem(Loc.T("Tray.ForgetCurrent"));
         forgetCurrent.Click += (s, e) =>
@@ -1010,7 +1119,7 @@ internal sealed class KeeperContext : ApplicationContext
         var openData = new ToolStripMenuItem(Loc.T("Tray.OpenData"));
         openData.Click += (s, e) =>
         {
-            string dataDirectory = Path.GetDirectoryName(DataPath)!;
+            string dataDirectory = AppPaths.DataDirectory;
             Directory.CreateDirectory(dataDirectory);
             _ = Process.Start(new ProcessStartInfo(dataDirectory) { UseShellExecute = true });
         };
@@ -1045,16 +1154,32 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void OpenSettings()
     {
-        using var form = new SettingsForm(settings, WindowCatalog.Capture());
-        if (form.ShowDialog() != DialogResult.OK)
-            return;
+        List<WindowRule> previousRules = settings.Rules;
+        using (var form = new SettingsForm(settings, WindowCatalog.Capture()))
+        {
+            if (ShowSingleDialog(form) != DialogResult.OK)
+                return;
+        }
 
         settings.Normalize();
         RefreshTrayLanguage();
         enabled = settings.Enabled;
         enabledItem.Checked = enabled;
-        Prune(profiles, settings.MaxAgeDays);
-        tracked.Clear();
+        ProfileStore.Prune(profiles, settings.MaxAgeDays, activeProfile);
+        ApplyTitleRules();
+        // Windows of unaffected processes keep their state; re-adopting them
+        // would confuse primary and cascaded windows.
+        foreach (var (hwnd, entry) in tracked.ToList())
+        {
+            string process = WindowKey.ProcessOf(entry.Key);
+            if (!WindowRule.SameBehavior(
+                previousRules.LastOrDefault(rule => string.Equals(
+                    rule.Process, process, StringComparison.OrdinalIgnoreCase)),
+                settings.RuleFor(process)))
+            {
+                tracked.Remove(hwnd);
+            }
+        }
         AdoptExistingWindows();
         Save();
     }
@@ -1064,7 +1189,27 @@ internal sealed class KeeperContext : ApplicationContext
         string diagnostics = Diagnostics.Build(
             profiles.Count, saved.Count, settings.Rules.Count);
         using var form = new AboutForm(diagnostics);
-        _ = form.ShowDialog();
+        _ = ShowSingleDialog(form);
+    }
+
+    // The tray icon keeps reacting while a dialog is open. A second settings
+    // dialog would silently overwrite the changes of the first one.
+    private DialogResult ShowSingleDialog(Form form)
+    {
+        if (openDialog != null)
+        {
+            openDialog.Activate();
+            return DialogResult.Cancel;
+        }
+        openDialog = form;
+        try
+        {
+            return form.ShowDialog();
+        }
+        finally
+        {
+            openDialog = null;
+        }
     }
 
     private static Icon LoadTrayIcon()
@@ -1094,6 +1239,7 @@ internal sealed class KeeperContext : ApplicationContext
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         trackingTimer.Stop();
         FlushTracked();
+        displaySettleTimer.Dispose();
         tray.Visible = false;
         tray.Dispose();
         hook.Release();
@@ -1101,12 +1247,9 @@ internal sealed class KeeperContext : ApplicationContext
 
     private void FlushTracked()
     {
-        RefreshTrackedPlacements();
-        foreach (TrackedWindow entry in tracked.Values)
-        {
-            if (ShouldRemember(entry))
-                Remember(entry);
-        }
+        if (IsDisplaySettled())
+            RefreshTrackedPlacements();
+        RememberTracked();
         Save();
     }
 }
@@ -1222,6 +1365,7 @@ internal static class Win32
 
     public delegate void WinEventDelegate(IntPtr hook, uint eventId, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
     public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+    public delegate bool EnumMonitorsProc(IntPtr monitor, IntPtr dc, ref RECT bounds, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT
@@ -1250,14 +1394,18 @@ internal static class Win32
 
     public static uint DpiForScreen(Screen screen)
     {
+        var center = new POINT
+        {
+            X = screen.Bounds.Left + screen.Bounds.Width / 2,
+            Y = screen.Bounds.Top + screen.Bounds.Height / 2,
+        };
+        return DpiForMonitor(MonitorFromPoint(center, 2 /* MONITOR_DEFAULTTONEAREST */));
+    }
+
+    public static uint DpiForMonitor(IntPtr monitor)
+    {
         try
         {
-            var center = new POINT
-            {
-                X = screen.Bounds.Left + screen.Bounds.Width / 2,
-                Y = screen.Bounds.Top + screen.Bounds.Height / 2,
-            };
-            IntPtr monitor = MonitorFromPoint(center, 2 /* MONITOR_DEFAULTTONEAREST */);
             if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out uint dpiX, out _) == 0)
                 return dpiX;
         }
@@ -1275,6 +1423,7 @@ internal static class Win32
     [DllImport("user32.dll", SetLastError = true)] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, EnumMonitorsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);

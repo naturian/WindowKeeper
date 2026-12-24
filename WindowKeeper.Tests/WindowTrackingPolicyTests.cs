@@ -15,6 +15,7 @@ public sealed class WindowTrackingPolicyTests
     [InlineData("mmc|MMCMainFrame|Console", "mmc|MMCMainFrame|Geräte-Manager", true)]
     [InlineData("mmc|MMCMainFrame|Geräte-Manager", "mmc|OtherClass|Geräte-Manager", false)]
     [InlineData("explorer|CabinetWClass|A", "notepad|Notepad|A", false)]
+    [InlineData("msedge|Chrome|Page | Site", "msedge|Chrome|Other", true)]
     public void WindowFamilyIgnoresOnlyTheSettlingTitle(
         string first, string second, bool expected)
     {
@@ -68,4 +69,58 @@ public sealed class WindowTrackingPolicyTests
         Assert.Same(primary.Last, saved[key]);
         Assert.Equal(timestamp, saved[key].LastUsed);
     }
+
+    [Fact]
+    public void RearrangedWindowDoesNotReplaceSavedPosition()
+    {
+        var saved = new Dictionary<string, Placement> { ["k"] = At(100) };
+        var entry = new TrackedWindow { Key = "k", Last = At(100) };
+
+        entry.Last = At(0); // moved by Windows during the display change
+        WindowTrackingPolicy.Protect(entry, now: 0, settlingMs: 1_000);
+        WindowTrackingPolicy.Observe(entry, At(5), now: 500);
+        WindowTrackingPolicy.Observe(entry, At(5), now: 5_000);
+
+        Assert.False(WindowTrackingPolicy.NeedsFlush(saved, entry, 5_000));
+        Assert.False(WindowTrackingPolicy.TryRemember(saved, entry, DateTimeOffset.UnixEpoch));
+        Assert.Equal(100, saved["k"].X);
+        Assert.Equal(DateTimeOffset.UnixEpoch, saved["k"].LastUsed);
+    }
+
+    [Fact]
+    public void MovingARearrangedWindowIsRememberedAgain()
+    {
+        var saved = new Dictionary<string, Placement> { ["k"] = At(100) };
+        var entry = new TrackedWindow { Key = "k", Last = At(0) };
+        WindowTrackingPolicy.Protect(entry, now: 0, settlingMs: 1_000);
+
+        WindowTrackingPolicy.Observe(entry, At(300), now: 2_000);
+
+        Assert.True(WindowTrackingPolicy.NeedsFlush(saved, entry, 2_000));
+        Assert.True(WindowTrackingPolicy.TryRemember(saved, entry, DateTimeOffset.UtcNow));
+        Assert.Equal(300, saved["k"].X);
+    }
+
+    [Fact]
+    public void UnknownRearrangedWindowIsStoredOnceSettled()
+    {
+        var saved = new Dictionary<string, Placement>();
+        var entry = new TrackedWindow { Key = "k", Last = At(0) };
+        WindowTrackingPolicy.Protect(entry, now: 0, settlingMs: 1_000);
+
+        Assert.False(WindowTrackingPolicy.NeedsFlush(saved, entry, 500));
+        Assert.True(WindowTrackingPolicy.NeedsFlush(saved, entry, 1_500));
+    }
+
+    [Fact]
+    public void WindowAtSavedPositionBecomesPrimary()
+    {
+        Placement[] topmostFirst = [At(164), At(132), At(100)];
+
+        Assert.Equal([100, 132, 164], WindowTrackingPolicy
+            .PrimaryFirst(topmostFirst, placement => placement, At(100))
+            .Select(placement => placement.X));
+    }
+
+    private static Placement At(int x) => new() { X = x, Y = 50, Width = 800, Height = 600 };
 }

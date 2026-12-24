@@ -132,8 +132,8 @@ internal sealed class AboutForm : Form
 
     private static void OpenLogs()
     {
-        Directory.CreateDirectory(AppLog.LogDirectory);
-        _ = Process.Start(new ProcessStartInfo(AppLog.LogDirectory) { UseShellExecute = true });
+        Directory.CreateDirectory(AppPaths.LogDirectory);
+        _ = Process.Start(new ProcessStartInfo(AppPaths.LogDirectory) { UseShellExecute = true });
     }
 
     private static void OpenUrl(string url) =>

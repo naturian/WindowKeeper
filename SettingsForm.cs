@@ -85,7 +85,7 @@ internal sealed class SettingsForm : Form
             Padding = new Padding(12, 14, 12, 12),
         };
         generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 245));
-        generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+        generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
         generalGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         generalGrid.Controls.Add(enabled, 0, 0);
         generalGrid.SetColumnSpan(enabled, 3);

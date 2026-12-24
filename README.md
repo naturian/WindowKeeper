@@ -150,13 +150,17 @@ fall back to `normal`. A malformed JSON file is preserved with a
   90 days are pruned at startup.
 - Positions are also flushed when Windows locks or disconnects the session,
   enters standby, logs off or shuts down.
-- Positions are stored **per monitor configuration** (resolution + layout):
-  on a display change (`DisplaySettingsChanged`) WindowKeeper automatically
-  switches to the matching profile, so different setups do not overwrite
-  each other. Device name, DPI and working area are part of the profile, so a
-  scaling or taskbar-layout change gets its own positions.
-- Writes are atomic and retain one `.bak` file. Unexpected failures are logged
-  with rotation under `%LOCALAPPDATA%\WindowKeeper\Logs`.
+- Positions are stored **per monitor configuration** (resolution, layout and
+  DPI scaling): once a display change has settled, WindowKeeper switches to
+  the matching profile, so different setups do not overwrite each other.
+  Device names and the taskbar are not part of the profile, because Windows
+  renumbers displays and shows the taskbar late. Profiles written by version
+  2.4.3 and earlier are merged automatically; the most recent position wins.
+- Positions that Windows assigns to open windows during a display change do
+  not replace saved ones. A window is recorded again as soon as it is moved.
+  The same applies to windows that were already open when WindowKeeper starts.
+- Writes are atomic, are retried when another program locks the file, and
+  retain one `.bak` file. Unexpected failures are logged with rotation under `%LOCALAPPDATA%\WindowKeeper\Logs`.
 
 ### Privacy
 
@@ -164,20 +168,22 @@ By default, the position key includes the visible window title. Depending on
 the application this may contain a document, folder or page name. Use
 `IgnoreTitle` when all windows of a process should share a position, or
 `HashTitle` when separate positions are desired without storing titles in
-plaintext. No data is transmitted anywhere.
+plaintext. Entries saved before such a rule existed are converted when the rule
+is saved. A quarantined `positions.corrupt-…` file is left as it is and may
+still contain titles. No data is transmitted anywhere.
 
 ## Building & setup
 
 ```powershell
 dotnet publish -c Release -r win-x64 --self-contained `
   -p:PublishSingleFile=true -o publish-sc
-.\tools\build-installer.ps1 -Version 2.4.3 `
+.\tools\build-installer.ps1 -Version 2.5.0 `
   -SourceDir .\publish-sc -OutputDir .\installer-output
 ```
 
 The installer build helper downloads the pinned Inno Setup 7.0.2 compiler,
 verifies its SHA-256 hash and Authenticode publisher, and then creates
-`WindowKeeper-Setup-2.4.3.exe`.
+`WindowKeeper-Setup-2.5.0.exe`.
 
 `--install` prompts for elevation once, copies the published files to
 `%ProgramFiles%\WindowKeeper`, and registers the **WindowKeeper** scheduled
