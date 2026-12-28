@@ -11,7 +11,7 @@ scheme:
 Versions before 2.5.0 are described on the
 [releases page](https://github.com/naturian/WindowKeeper/releases).
 
-## 2.5.0 (unreleased)
+## 2.5.0 (2026-12-28)
 
 ### Before updating
 
